@@ -76,12 +76,22 @@ pub enum Keep {
     Both,
 }
 
+/// La ligne est une marque de conflit de Git : les sept caractères, puis le nom du côté ou la fin de ligne. Un
+/// soulignement de titre (`=========` en Markdown ou en reStructuredText) n'en est pas une.
+fn is_mark(line: &str, mark: &str) -> bool {
+    let Some(rest) = line.strip_prefix(mark) else {
+        return false;
+    };
+    let end = rest.trim_end_matches(['\r', '\n']);
+    end.is_empty() || (mark != "=======" && rest.starts_with(' '))
+}
+
 /// Résout le bloc de conflit qui contient la ligne `line` (à partir de 0), sinon le premier après.
 ///
 /// `None` s'il n'y a pas de bloc complet à résoudre.
 pub fn resolve(text: &str, line: usize, keep: Keep) -> Option<String> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let starts = |i: usize, mark: &str| lines[i].starts_with(mark);
+    let starts = |i: usize, mark: &str| is_mark(lines[i], mark);
     let mut from = 0;
     let (start, middle, base, end) = loop {
         let start = (from..lines.len()).find(|&i| starts(i, "<<<<<<<"))?;
@@ -506,7 +516,7 @@ pub enum Choice {
 /// Découpe un fichier en texte sûr et blocs de conflit.
 pub fn parse(text: &str) -> Vec<Segment> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let starts = |i: usize, mark: &str| lines[i].starts_with(mark);
+    let starts = |i: usize, mark: &str| is_mark(lines[i], mark);
     let mut segments = Vec::new();
     let (mut from, mut pos) = (0, 0);
     while pos < lines.len() {
@@ -650,6 +660,27 @@ mod tests {
         let second = resolve(TEXT, 10, Keep::Theirs).unwrap();
         assert!(second.ends_with("b\n2\n") && second.contains("vieux"));
         assert!(!has_conflict("=======\n"));
+    }
+
+    #[test]
+    fn title_underlines_are_not_conflict_marks() {
+        // Un titre souligné de « = » (Markdown, reStructuredText) dans un côté ne coupe pas le bloc.
+        let text =
+            "<<<<<<< HEAD\r\nTitre\r\n=========\r\nnous\r\n=======\r\neux\r\n>>>>>>> autre\r\n";
+        let segments = parse(text);
+        let [Segment::Conflict(block)] = segments.as_slice() else {
+            panic!("un seul bloc attendu : {segments:?}");
+        };
+        assert_eq!(block.ours, "Titre\r\n=========\r\nnous\r\n");
+        assert_eq!(block.theirs, "eux\r\n");
+        assert_eq!(
+            resolve(text, 0, Keep::Ours).unwrap(),
+            "Titre\r\n=========\r\nnous\r\n"
+        );
+        // Un fichier qui n'a que des soulignements et des flèches n'est pas en conflit.
+        let doc = "Titre\n=========\n<<<<<<<<< pas une marque\n=======x\n>>>>>>>>\n";
+        assert!(!has_conflict(doc));
+        assert_eq!(parse(doc), [Segment::Text(doc.into())]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Les gestes sur des lignes entières : commenter, dupliquer, déplacer, supprimer.
 //!
-//! Tout est en octets. Une sélection qui finit au début d'une ligne ne prend pas cette ligne.
+//! Tout est en octets. Une sélection qui finit au début d'une ligne ne prend pas cette ligne. Les fins de ligne
+//! Windows (`\r\n`) sont gardées : le `\r` n'appartient jamais au contenu d'une ligne.
 
 use std::{ops::Range, path::Path};
 
@@ -12,15 +13,41 @@ pub struct Change {
     pub selection: Range<usize>,
 }
 
-/// Les lignes entières touchées par la sélection, sans le saut de ligne final.
+/// Les lignes entières touchées par la sélection, sans la fin de ligne finale (`\r` compris).
 fn block(text: &str, selection: &Range<usize>) -> Range<usize> {
     let start = text[..selection.start].rfind('\n').map_or(0, |i| i + 1);
     let mut last = selection.end;
     if last > selection.start && text[..last].ends_with('\n') {
         last -= 1;
     }
-    let end = text[last..].find('\n').map_or(text.len(), |i| last + i);
+    let mut end = text[last..].find('\n').map_or(text.len(), |i| last + i);
+    if end > start && text[..end].ends_with('\r') && text[end..].starts_with('\n') {
+        end -= 1;
+    }
     start..end
+}
+
+/// La fin de ligne du fichier : `\r\n` s'il en a, sinon `\n`.
+fn newline(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+/// La longueur de la fin de ligne qui commence à `at` (0 en fin de texte).
+fn ending_after(text: &str, at: usize) -> usize {
+    match &text[at..] {
+        rest if rest.starts_with("\r\n") => 2,
+        rest if rest.starts_with('\n') => 1,
+        _ => 0,
+    }
+}
+
+/// La longueur de la fin de ligne qui finit juste avant `at`.
+fn ending_before(text: &str, at: usize) -> usize {
+    match &text[..at] {
+        head if head.ends_with("\r\n") => 2,
+        head if head.ends_with('\n') => 1,
+        _ => 0,
+    }
 }
 
 /// Ce qui ouvre et ferme un commentaire de ligne pour ce fichier.
@@ -42,7 +69,8 @@ pub fn comment_marks(path: &Path) -> Option<(&'static str, &'static str)> {
 /// Commente les lignes, ou les décommente si toutes le sont déjà.
 pub fn toggle_comment(text: &str, selection: Range<usize>, (open, close): (&str, &str)) -> Change {
     let range = block(text, &selection);
-    let lines: Vec<&str> = text[range.clone()].split('\n').collect();
+    let nl = newline(text);
+    let lines: Vec<&str> = text[range.clone()].split(nl).collect();
     let written = || lines.iter().filter(|l| !l.trim().is_empty());
     let indent = written()
         .map(|l| l.len() - l.trim_start().len())
@@ -78,10 +106,10 @@ pub fn toggle_comment(text: &str, selection: Range<usize>, (open, close): (&str,
             }
         })
         .collect();
-    let new = changed.join("\n");
+    let new = changed.join(nl);
     let selection = if selection.is_empty() {
         // Sans sélection, le curseur passe à la ligne suivante : on commente en série.
-        let next = range.start + new.len() + usize::from(range.end < text.len());
+        let next = range.start + new.len() + ending_after(text, range.end);
         next..next
     } else {
         range.start..range.start + new.len()
@@ -96,10 +124,11 @@ pub fn toggle_comment(text: &str, selection: Range<usize>, (open, close): (&str,
 pub fn duplicate(text: &str, selection: Range<usize>) -> Change {
     let range = block(text, &selection);
     let lines = &text[range.clone()];
-    let by = lines.len() + 1;
+    let nl = newline(text);
+    let by = lines.len() + nl.len();
     Change {
         range: range.end..range.end,
-        text: format!("\n{lines}"),
+        text: format!("{nl}{lines}"),
         selection: selection.start + by..selection.end + by,
     }
 }
@@ -107,9 +136,9 @@ pub fn duplicate(text: &str, selection: Range<usize>) -> Change {
 pub fn delete(text: &str, selection: Range<usize>) -> Change {
     let mut range = block(text, &selection);
     if range.end < text.len() {
-        range.end += 1;
+        range.end += ending_after(text, range.end);
     } else if range.start > 0 {
-        range.start -= 1;
+        range.start -= ending_before(text, range.start);
     }
     let at = range.start;
     Change {
@@ -123,27 +152,30 @@ pub fn delete(text: &str, selection: Range<usize>) -> Change {
 pub fn move_lines(text: &str, selection: Range<usize>, down: bool) -> Option<Change> {
     let range = block(text, &selection);
     let moved = &text[range.clone()];
+    let nl = newline(text);
     let (whole, new, start) = if down {
         // Le dernier saut de ligne du fichier ne fait pas une ligne à échanger.
-        if range.end + 1 >= text.len() {
+        let next = range.end + ending_after(text, range.end);
+        if next == range.end || next >= text.len() {
             return None;
         }
-        let after = block(text, &(range.end + 1..range.end + 1));
+        let after = block(text, &(next..next));
         let other = &text[after.clone()];
         (
             range.start..after.end,
-            format!("{other}\n{moved}"),
-            range.start + other.len() + 1,
+            format!("{other}{nl}{moved}"),
+            range.start + other.len() + nl.len(),
         )
     } else {
         if range.start == 0 {
             return None;
         }
-        let before = block(text, &(range.start - 1..range.start - 1));
+        let previous = range.start - ending_before(text, range.start);
+        let before = block(text, &(previous..previous));
         let other = &text[before.clone()];
         (
             before.start..range.end,
-            format!("{moved}\n{other}"),
+            format!("{moved}{nl}{other}"),
             before.start,
         )
     };
@@ -201,5 +233,42 @@ mod tests {
 
         assert_eq!(apply(text, &delete(text, 4..4)), "un\ntrois\n");
         assert_eq!(apply("un\ndeux", &delete("un\ndeux", 4..4)), "un");
+    }
+
+    #[test]
+    fn windows_line_endings_are_kept() {
+        let html = "<p>a</p>\r\n<p>b</p>\r\n";
+        let on = toggle_comment(html, 0..0, ("<!--", "-->"));
+        let commented = apply(html, &on);
+        assert_eq!(commented, "<!-- <p>a</p> -->\r\n<p>b</p>\r\n");
+        assert_eq!(on.selection, 19..19);
+        let off = toggle_comment(&commented, 0..0, ("<!--", "-->"));
+        assert_eq!(apply(&commented, &off), html);
+        let both = toggle_comment(html, 0..html.len(), ("//", ""));
+        assert_eq!(apply(html, &both), "// <p>a</p>\r\n// <p>b</p>\r\n");
+
+        let text = "a\r\nb\r\nc";
+        assert_eq!(
+            apply(text, &move_lines(text, 3..3, true).unwrap()),
+            "a\r\nc\r\nb"
+        );
+        assert_eq!(
+            apply(text, &move_lines(text, 3..3, false).unwrap()),
+            "b\r\na\r\nc"
+        );
+        assert_eq!(
+            apply(text, &move_lines(text, 6..6, false).unwrap()),
+            "a\r\nc\r\nb"
+        );
+        assert_eq!(move_lines(text, 6..6, true), None);
+        assert_eq!(move_lines("a\r\nb\r\n", 3..3, true), None);
+        let down = move_lines(text, 3..4, true).unwrap();
+        assert_eq!(&apply(text, &down)[down.selection], "b");
+
+        let dup = duplicate(text, 6..6);
+        assert_eq!(apply(text, &dup), "a\r\nb\r\nc\r\nc");
+        assert_eq!(dup.selection, 9..9);
+        assert_eq!(apply(text, &delete(text, 3..3)), "a\r\nc");
+        assert_eq!(apply(text, &delete(text, 6..6)), "a\r\nb");
     }
 }

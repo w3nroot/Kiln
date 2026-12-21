@@ -521,7 +521,10 @@ impl Engine {
                     }
                 }
                 Event::HealthChanged(id, healthy) => {
-                    if let Some(rt) = self.runtimes.get_mut(&id) {
+                    // Un ping parti juste avant l'arret ne doit pas redonner un etat a une app arretee.
+                    if let Some(rt) = self.runtimes.get_mut(&id)
+                        && matches!(rt.status, AppStatus::Running | AppStatus::Building)
+                    {
                         rt.healthy = Some(healthy);
                     }
                 }
@@ -807,13 +810,22 @@ impl Engine {
         let handle = RunningHandle::new();
         let pgid_slot = handle.pgid.clone();
         let stop_requested = handle.stop_requested.clone();
+        // Leve quand le thread de l'app se termine, quelle qu'en soit la raison : le ping s'arrete avec lui.
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(url) = config.url.clone() {
-            spawn_health_watcher(id, url, stop_requested.clone(), self.event_tx.clone());
+            spawn_health_watcher(
+                id,
+                url,
+                stop_requested.clone(),
+                finished.clone(),
+                self.event_tx.clone(),
+            );
         }
         self.handles.insert(id, handle);
         let tx = self.event_tx.clone();
         std::thread::spawn(move || {
             run_app_thread(config, pgid_slot, stop_requested, tx);
+            finished.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         ActionOutcome::Started
     }

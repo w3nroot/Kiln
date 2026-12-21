@@ -619,13 +619,123 @@ pub fn found_in(root: &Path) -> Vec<Found> {
     found
 }
 
-/// Le premier mot de l'instruction, en minuscules, sans parenthèse.
+/// Une instruction d'un texte SQL : son texte tel quel, et les mots de son code au premier niveau, en minuscules (hors
+/// commentaires, chaînes, identifiants entre guillemets et parenthèses).
+struct Statement {
+    text: String,
+    words: Vec<String>,
+    /// Le premier mot du code, même entre parenthèses (« (SELECT 1) »).
+    first: String,
+}
+
+/// Découpe `sql` en instructions aux points-virgules du code : ni ceux des chaînes (`'…'`, `"…"`, `` `…` ``, `[…]`,
+/// `$$…$$`), ni ceux des commentaires (`-- …`, `/* … */`) ne comptent, et une apostrophe dans un commentaire n'ouvre pas
+/// de chaîne. Une instruction faite seulement de commentaires est écartée.
+fn statements(sql: &str) -> Vec<Statement> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut statements = Vec::new();
+    let (mut text, mut word, mut words, mut first) =
+        (String::new(), String::new(), Vec::new(), String::new());
+    let mut depth = 0usize;
+    let mut has_code = false;
+    let mut i = 0;
+    // Termine le mot en cours ; seuls ceux du premier niveau sont gardés.
+    let flush = |word: &mut String, words: &mut Vec<String>, first: &mut String, depth: usize| {
+        if word.is_empty() {
+            return;
+        }
+        let lower = word.to_lowercase();
+        if first.is_empty() {
+            *first = lower.clone();
+        }
+        if depth == 0 {
+            words.push(lower);
+        }
+        word.clear();
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        // Un passage à recopier tel quel, sans code : commentaire ou chaîne, jusqu'à `close` (inclus).
+        let skip_to = |from: usize, close: &[char]| -> usize {
+            let mut j = from;
+            while j < chars.len() {
+                if chars[j..].starts_with(close) {
+                    return j + close.len();
+                }
+                j += 1;
+            }
+            chars.len()
+        };
+        let end = match (c, next) {
+            ('-', Some('-')) => Some(skip_to(i + 2, &['\n'])),
+            ('/', Some('*')) => Some(skip_to(i + 2, &['*', '/'])),
+            ('\'' | '"' | '`', _) => Some(skip_to(i + 1, &[c])),
+            ('[', _) => Some(skip_to(i + 1, &[']'])),
+            ('$', _) => {
+                // `$tag$…$tag$` (PostgreSQL) ; `$1` est un paramètre.
+                let tag: String = chars[i + 1..]
+                    .iter()
+                    .take_while(|c| c.is_alphanumeric() || **c == '_')
+                    .collect();
+                let after = i + 1 + tag.chars().count();
+                (chars.get(after) == Some(&'$') && !tag.starts_with(|c: char| c.is_ascii_digit()))
+                    .then(|| {
+                        let delimiter: Vec<char> = format!("${tag}$").chars().collect();
+                        skip_to(after + 1, &delimiter)
+                    })
+            }
+            _ => None,
+        };
+        if let Some(end) = end {
+            flush(&mut word, &mut words, &mut first, depth);
+            // Une chaîne est du code ; un commentaire non.
+            has_code |= !matches!((c, next), ('-', Some('-')) | ('/', Some('*')));
+            text.extend(&chars[i..end]);
+            i = end;
+            continue;
+        }
+        if c == ';' && depth == 0 {
+            flush(&mut word, &mut words, &mut first, depth);
+            if has_code {
+                statements.push(Statement {
+                    text: std::mem::take(&mut text),
+                    words: std::mem::take(&mut words),
+                    first: std::mem::take(&mut first),
+                });
+            }
+            has_code = false;
+            i += 1;
+            continue;
+        }
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut words, &mut first, depth);
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        has_code |= !c.is_whitespace();
+        text.push(c);
+        i += 1;
+    }
+    flush(&mut word, &mut words, &mut first, depth);
+    if has_code {
+        statements.push(Statement { text, words, first });
+    }
+    statements
+}
+
+/// Le premier mot de l'instruction, en minuscules, après les commentaires et les parenthèses.
 pub fn first_word(sql: &str) -> String {
-    sql.trim_start_matches(|c: char| c == '(' || c.is_whitespace())
-        .chars()
-        .take_while(char::is_ascii_alphabetic)
-        .collect::<String>()
-        .to_ascii_lowercase()
+    statements(sql)
+        .into_iter()
+        .next()
+        .map(|s| s.first)
+        .unwrap_or_default()
 }
 
 /// L'instruction ne fait que lire.
@@ -636,46 +746,37 @@ pub fn is_read(sql: &str) -> bool {
     )
 }
 
-/// Ce qu'on refuse d'écrire sans confirmation : effacer ou modifier toute une table d'un coup.
+/// Ce qu'on refuse d'écrire sans confirmation : effacer ou modifier toute une table d'un coup. Seul compte un `WHERE`
+/// de l'instruction elle-même : pas celui d'une sous-requête, d'une chaîne ou d'un commentaire.
 pub fn check_write(sql: &str) -> Result<(), String> {
-    for statement in split(sql) {
-        let lower = statement.to_ascii_lowercase();
-        let words: Vec<&str> = lower
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .filter(|w| !w.is_empty())
-            .collect();
-        let first = words.first().copied().unwrap_or("");
-        if matches!(first, "update" | "delete") && !words.contains(&"where") {
+    for statement in statements(sql) {
+        let words = &statement.words;
+        // Après un `WITH`, les requêtes nommées sont entre parenthèses : le verbe est le premier qui suit.
+        let verb = match words.first().map(String::as_str) {
+            Some("with") => words.iter().find(|w| {
+                matches!(
+                    w.as_str(),
+                    "select" | "insert" | "update" | "delete" | "merge"
+                )
+            }),
+            first => first.and_then(|_| words.first()),
+        };
+        let Some(verb) = verb.filter(|v| matches!(v.as_str(), "update" | "delete")) else {
+            continue;
+        };
+        if !words.iter().any(|w| w == "where") {
             return Err(format!(
                 "{} sans WHERE touche toutes les lignes : ajoutez WHERE true si c'est voulu",
-                first.to_uppercase()
+                verb.to_uppercase()
             ));
         }
     }
     Ok(())
 }
 
-/// Les instructions d'un texte, séparées par des points-virgules hors des chaînes.
+/// Les instructions d'un texte, séparées par des points-virgules hors des chaînes et des commentaires.
 pub(crate) fn split(sql: &str) -> Vec<String> {
-    let mut statements = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    for c in sql.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '\'' || c == '"' => quote = Some(c),
-            None if c == ';' => {
-                statements.push(std::mem::take(&mut current));
-                continue;
-            }
-            None => {}
-        }
-        current.push(c);
-    }
-    statements.push(current);
-    statements.retain(|s| !s.trim().is_empty());
-    statements
+    statements(sql).into_iter().map(|s| s.text).collect()
 }
 
 /// SQLite : toutes les instructions dans une transaction, puis le nombre de lignes touchées.
@@ -1203,6 +1304,43 @@ mod tests {
         assert!(check_write("DELETE FROM t WHERE true").is_ok());
         assert!(check_write("INSERT INTO t VALUES (';delete')").is_ok());
         assert!(is_read(" (SELECT 1)") && is_read("pragma x") && !is_read("drop table t"));
+    }
+
+    #[test]
+    fn only_the_statement_own_where_counts() {
+        // Le WHERE d'une sous-requête, d'une chaîne ou d'un commentaire ne protège pas la table.
+        assert!(check_write("UPDATE t SET a = (SELECT max(x) FROM y WHERE y.k = 1)").is_err());
+        assert!(check_write("UPDATE t SET note = 'where'").is_err());
+        assert!(check_write("DELETE FROM t -- keep where").is_err());
+        assert!(check_write("DELETE FROM t /* where */").is_err());
+        assert!(check_write("WITH x AS (SELECT 1 WHERE true) DELETE FROM t").is_err());
+        assert!(check_write("WITH x AS (SELECT 1) DELETE FROM t WHERE id IN (SELECT 1)").is_ok());
+        assert!(check_write("UPDATE t SET a = 1 WHERE id = (SELECT 1)").is_ok());
+        // Une mise à jour en cas de doublon n'est pas un UPDATE de toute la table.
+        assert!(
+            check_write("INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 2").is_ok()
+        );
+    }
+
+    #[test]
+    fn comments_and_quotes_do_not_change_the_split() {
+        // L'apostrophe du commentaire n'ouvre pas de chaîne : le second DELETE reste une instruction à part.
+        let sql = "-- l'ancien code\nDELETE FROM t WHERE id = 1; DELETE FROM u";
+        assert_eq!(split(sql).len(), 2);
+        assert!(check_write(sql).is_err());
+        assert_eq!(split("SELECT 1; -- fin\n").len(), 1);
+        assert_eq!(split("SELECT 1; /* a;b */ SELECT 2").len(), 2);
+        assert_eq!(split("SELECT `a;b`, [c;d], 'e;f', \"g;h\" FROM t").len(), 1);
+        assert_eq!(
+            split("CREATE FUNCTION f() RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql; SELECT $1")
+                .len(),
+            2
+        );
+        assert_eq!(split("SELECT 'l''été; ici'").len(), 1);
+        // Une lecture précédée d'un commentaire reste une lecture.
+        assert!(is_read("-- les clients\nSELECT * FROM clients"));
+        assert!(is_read("/* note */ (SELECT 1)"));
+        assert_eq!(first_word("  \n-- a\n/* b */ Update t"), "update");
     }
 
     #[test]

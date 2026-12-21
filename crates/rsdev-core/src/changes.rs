@@ -66,6 +66,9 @@ pub fn committed_lines(marks: &[Mark], lines: Range<usize>) -> Option<Range<usiz
 }
 
 /// Le remplacement, en octets du texte actuel, qui remet les lignes d'une marque comme au commit.
+///
+/// Les lignes remises prennent les fins de ligne du texte actuel : sous Windows, `git show` rend `\n` là où le fichier
+/// a `\r\n`.
 pub fn revert(old: &str, new: &str, mark: &Mark) -> (Range<usize>, String) {
     let offset = |text: &str, line: usize| {
         text.split_inclusive('\n')
@@ -73,19 +76,31 @@ pub fn revert(old: &str, new: &str, mark: &Mark) -> (Range<usize>, String) {
             .map(str::len)
             .sum::<usize>()
     };
+    let nl = if new.contains("\r\n") { "\r\n" } else { "\n" };
+    let converted;
+    let old = if nl == "\r\n" && !old.contains("\r\n") {
+        converted = old.replace('\n', "\r\n");
+        converted.as_str()
+    } else {
+        old
+    };
     let mut range = offset(new, mark.lines.start)..offset(new, mark.lines.end);
     let mut text =
         old[offset(old, mark.old_lines.start)..offset(old, mark.old_lines.end)].to_owned();
     // La dernière ligne d'un fichier n'a pas toujours de fin de ligne.
     if !text.is_empty() && !text.ends_with('\n') && range.end < new.len() {
-        text.push('\n');
+        text.push_str(nl);
     }
     if !text.is_empty() && range.start == new.len() && !new.is_empty() && !new.ends_with('\n') {
-        text.insert(0, '\n');
+        text.insert_str(0, nl);
     }
     // Retirer les dernières lignes retire aussi la fin de ligne qui les précède, si le commit n'en avait pas.
     if range.end == new.len() && mark.old_lines.is_empty() && !old.ends_with('\n') {
-        range.start -= usize::from(new[..range.start].ends_with('\n'));
+        range.start -= match &new[..range.start] {
+            head if head.ends_with("\r\n") => 2,
+            head if head.ends_with('\n') => 1,
+            _ => 0,
+        };
     }
     (range, text)
 }
@@ -197,6 +212,24 @@ mod tests {
                 text.replace_range(range, &put);
             }
             assert!(marks(old, &text).is_empty(), "{old:?} {new:?} → {text:?}");
+        }
+    }
+
+    #[test]
+    fn reverting_keeps_the_windows_line_endings_of_the_file() {
+        // Le commit (lu par `git show`) a des `\n`, le fichier ouvert des `\r\n`.
+        for (old, new, expected) in [
+            ("a\nb\nc\n", "a\r\nB\r\nc\r\n", "a\r\nb\r\nc\r\n"),
+            ("a\nb\nc\n", "a\r\nc\r\n", "a\r\nb\r\nc\r\n"),
+            ("a\nb", "a\r\nb\r\nx", "a\r\nb"),
+            ("a\nb", "a\r\nB", "a\r\nb"),
+        ] {
+            let mut text = new.to_owned();
+            for mark in marks(old, new).iter().rev() {
+                let (range, put) = revert(old, &text, mark);
+                text.replace_range(range, &put);
+            }
+            assert_eq!(text, expected, "{old:?} {new:?}");
         }
     }
 

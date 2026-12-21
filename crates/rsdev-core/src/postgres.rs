@@ -100,12 +100,8 @@ impl Url {
 
     pub fn query(&self, sql: &str) -> Result<Grid, String> {
         let sql = sql.trim().trim_end_matches(';').trim_end();
-        let first: String = sql
-            .trim_start_matches(['(', ' ', '\n'])
-            .chars()
-            .take_while(char::is_ascii_alphabetic)
-            .collect::<String>()
-            .to_ascii_lowercase();
+        // Commentaires, tabulations et parenthèses de tête compris.
+        let first = crate::database::first_word(sql);
         if !READS.contains(&first.as_str()) {
             return Err(format!(
                 "Lecture seule : {}",
